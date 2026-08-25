@@ -79,6 +79,12 @@ rowbound run <spreadsheet-id>             # fill the table
 
 Open the sheet: the columns are filled. Cells that already have values are always skipped, so re-running is safe and never re-spends API calls.
 
+### Parallel row processing
+
+`settings.concurrency` controls how many rows Rowbound processes at once (for example, `rowbound config set <spreadsheet-id> --concurrency 4`). Actions within each row remain sequential and dependency-sorted, while the existing rate limit remains global across all active rows. Source-sheet cell writes are serialized, and `write` actions serialize their full read-decide-write operation per destination tab; different destination tabs can still proceed independently.
+
+After cancellation or tab disablement, active rows may settle cleanly, but Rowbound starts no new rows. With concurrency above one, progress callbacks and row-completion messages naturally follow completion order rather than input order.
+
 ## 7. Check the results
 
 ```bash

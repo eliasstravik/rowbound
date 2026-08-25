@@ -1,3 +1,4 @@
+import { KeyedMutex } from "./async-mutex.js";
 import { flattenItem, forceText } from "./cell-utils.js";
 import { extractValue } from "./extractor.js";
 import type { OnMissingCallback } from "./template.js";
@@ -17,6 +18,8 @@ export interface WriteOptions {
   dryRun?: boolean;
   onMissing?: OnMissingCallback;
 }
+
+const destinationMutex = new KeyedMutex();
 
 /**
  * Execute a write action: resolve column mappings from the current row context
@@ -78,77 +81,80 @@ export async function executeWrite(
     resolvedRows.push(row);
   }
 
-  // Read destination tab to determine row positions
-  let destHeaders: string[];
-  let destRows: Row[];
-  try {
-    destHeaders = await adapter.getHeaders(destRef);
-    destRows = await adapter.readRows(destRef);
-  } catch {
-    return `error: tab "${action.destTab}" not found or not accessible`;
-  }
-
-  const mode = action.mode ?? "append";
-  let writtenCount = 0;
-
-  if (mode === "append") {
-    const updates: CellUpdate[] = [];
-    for (let i = 0; i < resolvedRows.length; i++) {
-      // Next empty row: existing data rows + header row + 1-indexed offset + position in batch
-      const sheetRow = destRows.length + 2 + i;
-      const resolvedRow = resolvedRows[i]!;
-      for (const [col, val] of Object.entries(resolvedRow)) {
-        if (val !== "" && destHeaders.includes(col)) {
-          updates.push({ row: sheetRow, column: col, value: forceText(val) });
-        }
-      }
-      writtenCount++;
-    }
-    if (updates.length > 0 && !dryRun) {
-      await adapter.writeBatch(destRef, updates);
-    }
-  } else {
-    // upsert
-    if (!action.upsertMatch?.column || !action.upsertMatch?.value) {
-      return "error: upsert requires upsertMatch.column and upsertMatch.value";
+  const lockKey = JSON.stringify([spreadsheetId, action.destTab]);
+  return destinationMutex.runExclusive(lockKey, async () => {
+    // The read-decide-write sequence must be atomic for each destination tab.
+    let destHeaders: string[];
+    let destRows: Row[];
+    try {
+      destHeaders = await adapter.getHeaders(destRef);
+      destRows = await adapter.readRows(destRef);
+    } catch {
+      return `error: tab "${action.destTab}" not found or not accessible`;
     }
 
-    for (const resolvedRow of resolvedRows) {
-      const matchVal = resolveTemplate(
-        action.upsertMatch.value,
-        context,
-        onMissing,
-      );
+    const mode = action.mode ?? "append";
+    let writtenCount = 0;
 
-      // Find existing row in destination
-      const existingIndex = destRows.findIndex(
-        (r) => r[action.upsertMatch!.column] === matchVal,
-      );
-
+    if (mode === "append") {
       const updates: CellUpdate[] = [];
-      // Update existing row or append after last row
-      const sheetRow =
-        existingIndex >= 0 ? existingIndex + 2 : destRows.length + 2;
-
-      for (const [col, val] of Object.entries(resolvedRow)) {
-        if (destHeaders.includes(col)) {
-          updates.push({ row: sheetRow, column: col, value: forceText(val) });
+      for (let i = 0; i < resolvedRows.length; i++) {
+        // Next empty row: existing data rows + header row + 1-indexed offset + position in batch
+        const sheetRow = destRows.length + 2 + i;
+        const resolvedRow = resolvedRows[i]!;
+        for (const [col, val] of Object.entries(resolvedRow)) {
+          if (val !== "" && destHeaders.includes(col)) {
+            updates.push({ row: sheetRow, column: col, value: forceText(val) });
+          }
         }
+        writtenCount++;
       }
-
       if (updates.length > 0 && !dryRun) {
         await adapter.writeBatch(destRef, updates);
       }
-
-      // Track appended rows so subsequent upserts in the same action don't duplicate
-      if (existingIndex < 0) {
-        destRows.push(resolvedRow);
+    } else {
+      // upsert
+      if (!action.upsertMatch?.column || !action.upsertMatch?.value) {
+        return "error: upsert requires upsertMatch.column and upsertMatch.value";
       }
 
-      writtenCount++;
-    }
-  }
+      for (const resolvedRow of resolvedRows) {
+        const matchVal = resolveTemplate(
+          action.upsertMatch.value,
+          context,
+          onMissing,
+        );
 
-  const verb = mode === "upsert" ? "upserted" : "wrote";
-  return `${verb} ${writtenCount} row${writtenCount !== 1 ? "s" : ""} to ${action.destTab}`;
+        // Find existing row in destination
+        const existingIndex = destRows.findIndex(
+          (r) => r[action.upsertMatch!.column] === matchVal,
+        );
+
+        const updates: CellUpdate[] = [];
+        // Update existing row or append after last row
+        const sheetRow =
+          existingIndex >= 0 ? existingIndex + 2 : destRows.length + 2;
+
+        for (const [col, val] of Object.entries(resolvedRow)) {
+          if (destHeaders.includes(col)) {
+            updates.push({ row: sheetRow, column: col, value: forceText(val) });
+          }
+        }
+
+        if (updates.length > 0 && !dryRun) {
+          await adapter.writeBatch(destRef, updates);
+        }
+
+        // Track appended rows so subsequent upserts in the same action don't duplicate
+        if (existingIndex < 0) {
+          destRows.push(resolvedRow);
+        }
+
+        writtenCount++;
+      }
+    }
+
+    const verb = mode === "upsert" ? "upserted" : "wrote";
+    return `${verb} ${writtenCount} row${writtenCount !== 1 ? "s" : ""} to ${action.destTab}`;
+  });
 }

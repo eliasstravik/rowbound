@@ -16,6 +16,19 @@ export function createRunTracker(state: RunState): {
   finalize: (aborted: boolean) => Promise<void>;
 } {
   const startTime = Date.now();
+  let checkpointQueue: Promise<void> = Promise.resolve();
+  let finalizing = false;
+
+  const enqueueCheckpoint = () => {
+    const snapshot = structuredClone(state);
+    checkpointQueue = checkpointQueue.then(async () => {
+      try {
+        await writeRunState(snapshot);
+      } catch {
+        // Checkpoints are best-effort; a later checkpoint or finalize can recover.
+      }
+    });
+  };
 
   return {
     onRowStart: (_rowIndex, _row) => {
@@ -48,11 +61,15 @@ export function createRunTracker(state: RunState): {
 
     onRowComplete: (_rowIndex, _updates) => {
       state.processedRows++;
-      // Fire-and-forget: checkpoint save after each row (best-effort)
-      writeRunState(state).catch(() => {});
+      if (!finalizing) {
+        enqueueCheckpoint();
+      }
     },
 
     finalize: async (aborted: boolean) => {
+      finalizing = true;
+      await checkpointQueue;
+
       if (aborted) {
         state.status = "aborted";
       } else if (state.errors.length > 0 && state.processedRows === 0) {
@@ -61,6 +78,12 @@ export function createRunTracker(state: RunState): {
         state.status = "completed";
       }
 
+      state.errors.sort(
+        (a, b) =>
+          a.rowIndex - b.rowIndex ||
+          a.actionId.localeCompare(b.actionId) ||
+          a.error.localeCompare(b.error),
+      );
       state.completedAt = new Date().toISOString();
       state.durationMs = Date.now() - startTime;
 

@@ -1,6 +1,7 @@
 import vm from "node:vm";
 import { sortActionsByDependency } from "./action-deps.js";
 import { executeAiAction } from "./ai.js";
+import { AsyncMutex } from "./async-mutex.js";
 import { evaluateCondition, preCheckExpression } from "./condition.js";
 import { executeExecAction } from "./exec.js";
 import { extractValue } from "./extractor.js";
@@ -64,6 +65,19 @@ export interface RunResult {
   skippedRows: number;
   errors: Array<{ rowIndex: number; actionId: string; error: string }>;
   updates: number;
+}
+
+interface RowProcessError {
+  rowIndex: number;
+  actionId: string;
+  actionOrder: number;
+  error: string;
+}
+
+interface RowProcessResult {
+  rowIndex: number;
+  updates: CellUpdate[];
+  errors: RowProcessError[];
 }
 
 /**
@@ -311,27 +325,10 @@ export async function runPipeline(
   const tabDataCache = new Map<string, Row[]>();
   tabDataCache.set(ref.sheetName || "Sheet1", rows);
 
-  // Warn if concurrency > 1 since it's not yet implemented
-  if (config.settings.concurrency > 1) {
-    console.warn(
-      `Warning: concurrency is set to ${config.settings.concurrency} but parallel row processing is not yet implemented. All rows will be processed sequentially (concurrency=1).`,
-    );
-  }
+  // Google Sheets source-cell writes remain immediate, but never overlap.
+  const sourceWriteMutex = new AsyncMutex();
 
-  for (const i of rowIndices) {
-    // Check if tab is still enabled (supports mid-run stop via config change)
-    if (options.checkEnabled) {
-      const enabled = await options.checkEnabled();
-      if (!enabled) {
-        break;
-      }
-    }
-
-    // Check abort signal between rows
-    if (signal?.aborted) {
-      break;
-    }
-
+  const processRow = async (i: number): Promise<RowProcessResult> => {
     // Build ID-keyed row from name-keyed sheet data
     const nameKeyedRow = rows[i]!;
     const row: Row = {};
@@ -348,12 +345,13 @@ export async function runPipeline(
     }
 
     const rowUpdates: CellUpdate[] = [];
+    const rowErrors: RowProcessError[] = [];
 
     options.onRowStart?.(i, row);
 
     const context: ExecutionContext = { row, env };
 
-    for (const action of actions) {
+    for (const [actionOrder, action] of actions.entries()) {
       // Check abort between actions (not just between rows)
       if (signal?.aborted) break;
 
@@ -483,16 +481,19 @@ export async function runPipeline(
           rowUpdates.push(update);
 
           if (!dryRun) {
-            await adapter.writeCell(ref, update);
+            await sourceWriteMutex.runExclusive(() =>
+              adapter.writeCell(ref, update),
+            );
           }
         }
 
         options.onActionComplete?.(i, action.id, value);
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
-        result.errors.push({
+        rowErrors.push({
           rowIndex: i,
           actionId: action.id,
+          actionOrder,
           error: err.message,
         });
         options.onError?.(i, action.id, err);
@@ -500,11 +501,72 @@ export async function runPipeline(
       }
     }
 
-    result.updates += rowUpdates.length;
-    result.processedRows++;
-
     options.onRowComplete?.(i, rowUpdates);
-  }
+
+    return { rowIndex: i, updates: rowUpdates, errors: rowErrors };
+  };
+
+  const rawConcurrency = config.settings.concurrency;
+  const concurrency = Number.isFinite(rawConcurrency)
+    ? Math.max(1, Math.floor(rawConcurrency))
+    : 1;
+  const rowResults: Array<RowProcessResult | undefined> = new Array(
+    rowIndices.length,
+  );
+  const claimMutex = new AsyncMutex();
+  let cursor = 0;
+  let stopped = false;
+
+  const claimNextRow = () =>
+    claimMutex.runExclusive(async () => {
+      if (stopped || signal?.aborted || cursor >= rowIndices.length) {
+        return undefined;
+      }
+
+      if (options.checkEnabled && !(await options.checkEnabled())) {
+        stopped = true;
+        return undefined;
+      }
+
+      // The signal may have fired while checkEnabled() was in progress.
+      if (signal?.aborted) {
+        stopped = true;
+        return undefined;
+      }
+
+      const position = cursor++;
+      return { position, rowIndex: rowIndices[position]! };
+    });
+
+  const worker = async () => {
+    while (true) {
+      const claim = await claimNextRow();
+      if (!claim) return;
+      rowResults[claim.position] = await processRow(claim.rowIndex);
+    }
+  };
+
+  const workerCount = Math.min(concurrency, rowIndices.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  const completedRows = rowResults.filter(
+    (rowResult): rowResult is RowProcessResult => rowResult !== undefined,
+  );
+  result.processedRows = completedRows.length;
+  result.updates = completedRows.reduce(
+    (count, rowResult) => count + rowResult.updates.length,
+    0,
+  );
+  result.errors = completedRows
+    .flatMap((rowResult) => rowResult.errors)
+    .sort(
+      (a, b) =>
+        a.rowIndex - b.rowIndex ||
+        a.actionOrder - b.actionOrder ||
+        a.actionId.localeCompare(b.actionId) ||
+        a.error.localeCompare(b.error),
+    )
+    .map(({ rowIndex, actionId, error }) => ({ rowIndex, actionId, error }));
 
   // Count skipped rows (rows outside the range)
   result.skippedRows = rows.length - result.processedRows;
